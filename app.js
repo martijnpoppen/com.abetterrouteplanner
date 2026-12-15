@@ -6,7 +6,7 @@ const flowActions = require('./lib/flows/actions');
 
 class ABRP extends OAuth2App {
   static OAUTH2_CLIENT = abrpOAuth2Client;
-  static OAUTH2_DEBUG = true;
+  static OAUTH2_DEBUG = false; // true logs tokens and the API key
   static OAUTH2_MULTI_SESSION = true;
 
     log() {

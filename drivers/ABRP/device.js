@@ -1,7 +1,8 @@
-const Homey = require('homey');
 const { OAuth2Device } = require('homey-oauth2app');
 const { sleep, getCurrentDatetime } = require('../../lib/helpers');
-const ABRP = require('../../lib/abrp');
+const { buildTelemetryPoint } = require('../../lib/abrp/telemetry');
+
+const REPAIR_MESSAGE = 'Please repair this device to log in to ABRP again';
 
 module.exports = class mainDevice extends OAuth2Device {
     async onOAuth2Init() {
@@ -9,7 +10,14 @@ module.exports = class mainDevice extends OAuth2Device {
             this.homey.app.log('[Device] - init =>', this.getName());
 
             await this.checkCapabilities();
-            await this.setABRPClient();
+
+            // Devices paired before the ABRP v2 login hold a v1 token, which
+            // the v2 API rejects and which can't be refreshed.
+            if (!this.hasV2Login()) {
+                this.homey.app.log(`[Device] ${this.getName()} - v1 login, repair needed`);
+                await this.setUnavailable(REPAIR_MESSAGE);
+                return;
+            }
 
             await this.setAvailable();
         } catch (error) {
@@ -17,38 +25,38 @@ module.exports = class mainDevice extends OAuth2Device {
         }
     }
 
-    async setABRPClient() {
-        this.ABRP = new ABRP({ token: this.oAuth2Client.getToken().access_token, api_key: Homey.env.CLIENT_SECRET });
+    hasV2Login() {
+        const token = this.oAuth2Client && this.oAuth2Client.getToken();
+        return !!(token && token.refresh_token);
     }
 
     async onCapability_Send(params) {
+        if (!this.hasV2Login()) {
+            await this.setUnavailable(REPAIR_MESSAGE).catch(this.error);
+            throw new Error(REPAIR_MESSAGE);
+        }
+
+        const vehicleId = this.getData().id;
+        const point = buildTelemetryPoint(params);
+
         try {
-            const tlm = {
-                ...(params.hasOwnProperty('soc') && { soc: params.soc }),
-                ...(params.hasOwnProperty('power') && { power: params.power }),
-                ...(params.hasOwnProperty('speed') && { speed: params.speed }),
-                ...(params.hasOwnProperty('lat') && { lat: params.lat }),
-                ...(params.hasOwnProperty('lon') && { lon: params.lon }),
-                ...(params.hasOwnProperty('is_charging') && { is_charging: params.is_charging }),
-                ...(params.hasOwnProperty('is_parked') && { is_parked: params.is_parked }),
-                ...(params.hasOwnProperty('odometer') && { odometer: params.odometer }),
-                ...(params.hasOwnProperty('est_battery_range') && { est_battery_range: params.est_battery_range })
-            };
+            this.homey.app.log(`[Device] ${this.getName()} - onCapability_Send`, Object.keys(point));
 
-            this.homey.app.log(`[Device] ${this.getName()} - onCapability_Send`, tlm);
+            await this.oAuth2Client.sendTelemetry(vehicleId, point);
 
-            const data = await this.ABRP.sendTlm(tlm);
+            await this.setCapabilityValue('updated_at', getCurrentDatetime()).catch(this.error);
+            if (!this.getAvailable()) await this.setAvailable().catch(this.error);
 
-            if (data) {
-                this.setCapabilityValue('updated_at', getCurrentDatetime());
-                return true;
+            return true;
+        } catch (error) {
+            this.homey.app.log(`[Device] ${this.getName()} - send failed:`, error.message);
+
+            // 401 means the refresh failed too: the login is gone.
+            if (error.statusCode === 401 || /repair/i.test(error.message)) {
+                await this.setUnavailable(REPAIR_MESSAGE).catch(this.error);
             }
 
-            return false;
-        } catch (error) {
-            this.homey.app.log(error.message);
-
-            return Promise.reject(error.message);
+            throw new Error(error.message);
         }
     }
 
