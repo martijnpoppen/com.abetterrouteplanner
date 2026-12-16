@@ -1,8 +1,10 @@
 const { OAuth2Device } = require('homey-oauth2app');
 const { sleep, getCurrentDatetime } = require('../../lib/helpers');
 const { buildTelemetryPoint } = require('../../lib/abrp/telemetry');
+const { sendTelemetryV1 } = require('../../lib/abrp/v1');
 
 const REPAIR_MESSAGE = 'Please repair this device to log in to ABRP again';
+const MIGRATE_WARNING = 'ABRP has a new login. Please repair this device to switch to it.';
 
 module.exports = class mainDevice extends OAuth2Device {
     async onOAuth2Init() {
@@ -11,12 +13,16 @@ module.exports = class mainDevice extends OAuth2Device {
 
             await this.checkCapabilities();
 
-            // Devices paired before the ABRP v2 login hold a v1 token, which
-            // the v2 API rejects and which can't be refreshed.
-            if (!this.hasV2Login()) {
-                this.homey.app.log(`[Device] ${this.getName()} - v1 login, repair needed`);
-                await this.setUnavailable(REPAIR_MESSAGE);
-                return;
+            if (this.hasV2Login()) {
+                await this.unsetWarning().catch(this.error);
+                await this.unsetStoreValue('v2MigrationNotified').catch(this.error);
+            } else {
+                // Paired before the ABRP v2 login: keeps working on v1 until
+                // the user repairs the device, which moves it to v2 in place
+                // (ABRP vehicle IDs are the same in v1 and v2).
+                this.homey.app.log(`[Device] ${this.getName()} - v1 login, asking for a repair`);
+                await this.setWarning(MIGRATE_WARNING).catch(this.error);
+                await this.notifyV2Migration();
             }
 
             await this.setAvailable();
@@ -25,24 +31,42 @@ module.exports = class mainDevice extends OAuth2Device {
         }
     }
 
+    // v2 logins come with a refresh token, v1 logins never do.
     hasV2Login() {
         const token = this.oAuth2Client && this.oAuth2Client.getToken();
         return !!(token && token.refresh_token);
     }
 
-    async onCapability_Send(params) {
-        if (!this.hasV2Login()) {
-            await this.setUnavailable(REPAIR_MESSAGE).catch(this.error);
-            throw new Error(REPAIR_MESSAGE);
-        }
-
-        const vehicleId = this.getData().id;
-        const point = buildTelemetryPoint(params);
+    // One timeline notification per device, so users who don't follow the
+    // forum still learn about the repair.
+    async notifyV2Migration() {
+        if (this.getStoreValue('v2MigrationNotified')) return;
 
         try {
-            this.homey.app.log(`[Device] ${this.getName()} - onCapability_Send`, Object.keys(point));
+            await this.homey.notifications.createNotification({
+                excerpt: `ABRP has a new login. Please repair **${this.getName()}** (device settings > Repair) to keep sending data to ABRP.`
+            });
+            await this.setStoreValue('v2MigrationNotified', true);
+        } catch (error) {
+            this.homey.app.log(`[Device] ${this.getName()} - notification failed:`, error.message || error);
+        }
+    }
 
-            await this.oAuth2Client.sendTelemetry(vehicleId, point);
+    async onCapability_Send(params) {
+        const v2 = this.hasV2Login();
+
+        try {
+            if (v2) {
+                const point = buildTelemetryPoint(params);
+                this.homey.app.log(`[Device] ${this.getName()} - onCapability_Send (v2)`, Object.keys(point));
+                await this.oAuth2Client.sendTelemetry(this.getData().id, point);
+            } else {
+                const token = this.oAuth2Client && this.oAuth2Client.getToken();
+                if (!token || !token.access_token) throw Object.assign(new Error(REPAIR_MESSAGE), { statusCode: 401 });
+
+                this.homey.app.log(`[Device] ${this.getName()} - onCapability_Send (v1)`);
+                await sendTelemetryV1({ token: token.access_token, apiKey: this.oAuth2Client.constructor.API_KEY, args: params });
+            }
 
             await this.setCapabilityValue('updated_at', getCurrentDatetime()).catch(this.error);
             if (!this.getAvailable()) await this.setAvailable().catch(this.error);
@@ -51,9 +75,10 @@ module.exports = class mainDevice extends OAuth2Device {
         } catch (error) {
             this.homey.app.log(`[Device] ${this.getName()} - send failed:`, error.message);
 
-            // 401 means the refresh failed too: the login is gone.
-            if (error.statusCode === 401 || /repair/i.test(error.message)) {
+            // 401 (and 403 on v1): the login is gone, only a repair helps.
+            if (error.statusCode === 401 || (!v2 && error.statusCode === 403) || /repair/i.test(error.message)) {
                 await this.setUnavailable(REPAIR_MESSAGE).catch(this.error);
+                throw new Error(REPAIR_MESSAGE);
             }
 
             throw new Error(error.message);
